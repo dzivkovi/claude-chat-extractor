@@ -28,9 +28,11 @@ Your 200k token conversation becomes ~50k tokens (75% reduction) while preservin
 
 **Note:** This tool extracts from Claude shared chat URLs and is designed for continuing conversations in Claude Desktop. Gemini share URLs (`gemini.google.com/share/...` and the short-link form `share.gemini.google/...`) are also supported — see [Gemini support](#gemini-support-experimental) below. ChatGPT (`chatgpt.com/share/...`) and Google AI Mode (`share.google/aimode/...`) are supported too — see [Google AI Mode support](#google-ai-mode-support-experimental).
 
-## What's new in v1.9.0
+## What's new in v1.9
 
-**Google AI Mode exports now keep their source links.** Google started hiding search-result URLs behind `/goto` redirects for visitors who are not signed in, so v1.8.0 exports had the answer text but none of the links. v1.9.0 resolves each redirect to the real URL, writes inline citations as named links, and adds a numbered Sources list under every answer, so a conversation handed to another model keeps its full trail back to the cited pages. Details in [Google's `/goto` links](#googles-goto-links-why-v180-exports-had-no-links). Claude, Gemini and ChatGPT extraction is unchanged.
+**v1.9.1: safer link handling.** Cited page titles are escaped so they cannot inject HTML, link targets cannot break markdown, a Google "unusual traffic" or consent page is never saved as a source, and link lookups are time-bounded so a dead network cannot stall a run. Exports from a healthy run are unchanged.
+
+**v1.9.0: Google AI Mode exports now keep their source links.** Google started hiding search-result URLs behind `/goto` redirects for visitors who are not signed in, so v1.8.0 exports had the answer text but none of the links. v1.9.0 resolves each redirect to the real URL, writes inline citations as named links, and adds a numbered Sources list under every answer, so a conversation handed to another model keeps its full trail back to the cited pages. Details in [Google's `/goto` links](#googles-goto-links-why-v180-exports-had-no-links). Link handling is locked down: only real Google redirect addresses are ever contacted, and only `http`/`https` links reach the markdown. Claude, Gemini and ChatGPT extraction is unchanged.
 
 ## Why Patchright? (Cloudflare Bot Detection)
 
@@ -78,7 +80,7 @@ claude-chat-extractor --version
 Prints the installed version and description, for example:
 
 ```text
-claude-chat-extractor 1.9.0
+claude-chat-extractor 1.9.1
 Extract and consolidate shared Claude, Gemini, ChatGPT, and Google AI Mode conversations
 ```
 
@@ -200,6 +202,7 @@ Answers are serialized DOM → markdown, so tables, nested lists, bold/italic, l
 - Inline citation chips become links named after the source, e.g. `[Medium · Sanjeeb Panda](https://medium.com/...) +2`, where `+2` is the number of further sources the chip folds away.
 - Each answer ends with a numbered **Sources** list read from the `rhs-col` carousel, including the cards hidden behind "Show all".
 - When the browser is not signed in to Google, almost every link on the page is a `/goto?url=<token>` redirect whose token only Google can decode. The tool asks Google where each one points (with redirects turned off, so the target site is never visited) and writes the real URL; YouTube links keep their `&t=` timestamp. A link that cannot be resolved is kept as the redirect, which still works when clicked, and the run prints how many.
+- Safety: the tool only contacts addresses that are exactly `https://www.google.<country>/goto` or `/url`, so a lookalike host such as `www.google.evil.com` is never contacted. Only `http` and `https` links are written to the markdown; `javascript:`, `data:` and other link types are dropped in any letter case, so an export cannot carry a link that runs code when clicked. Cited page titles are escaped, so a title cannot inject HTML. If Google answers a redirect with its own "unusual traffic" or consent page, the link is kept as the redirect rather than saved as a source. Lookups stop after 3 failures in a row or 60 seconds in total, so a dead network cannot stall the run, and they are skipped for PDF output.
 
 ### Google's `/goto` links (why v1.8.0 exports had no links)
 

@@ -21,10 +21,10 @@ import argparse
 import json
 import re
 import shutil
-import urllib.parse
+import time
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # Single source of truth: pyproject.toml. importlib.metadata reads the
 # installed package's metadata (populated by setuptools at build/install
@@ -36,7 +36,7 @@ try:
     __version__ = _pkg_meta["Version"]
     __description__ = _pkg_meta["Summary"]
 except (ImportError, PackageNotFoundError):
-    __version__ = "1.9.0"
+    __version__ = "1.9.1"
     __description__ = (
         "Extract and consolidate shared Claude, Gemini, ChatGPT, "
         "and Google AI Mode conversations"
@@ -849,16 +849,38 @@ def _extract_messages_aimode(page):
                 return false;
             };
 
+            // Third-party text used as a markdown link label (cited page
+            // titles, chip names). Same rules as the Python _md_text:
+            // one line, no brackets, no raw HTML, no code spans.
+            const mdText = (t) => t.replace(/\\s+/g, ' ').trim()
+                .replace(/\\[/g, '(').replace(/\\]/g, ')')
+                .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/`/g, "'");
+
             // Absolute URL of a link. AI Mode hands logged-out viewers
             // relative "/goto?url=<opaque token>" redirectors instead of
             // the real destination; a.href makes them absolute so they
             // stay clickable, and the Python side then resolves them to
-            // the real URL (see _resolve_google_redirects).
+            // the real URL (see _resolve_aimode_links).
+            // Allowlist on the normalised URL, so "JavaScript:", data:
+            // and other schemes can never reach the markdown.
             const absHref = (a) => {
                 const raw = a.getAttribute('href') || '';
-                if (!raw || raw.startsWith('#')
-                    || raw.startsWith('javascript:')) return '';
-                return a.href || '';
+                if (!raw || raw.startsWith('#')) return '';
+                try {
+                    const u = new URL(a.href);
+                    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+                        return '';
+                    }
+                    // Characters that could end or reshape a markdown
+                    // link are percent-encoded (same set as the Python
+                    // _safe_href).
+                    return u.href.replace(/[()\\[\\]<>\\s"\\\\`]/g,
+                        c => '%' + c.charCodeAt(0).toString(16)
+                            .toUpperCase().padStart(2, '0'));
+                } catch (e) {
+                    return '';
+                }
             };
 
             const tableToMd = (tbl) => {
@@ -965,7 +987,7 @@ def _extract_messages_aimode(page):
                             .match(/\\(\\+(\\d+)\\)/);
                         if (m) more = ` +${m[1]}`;
                     }
-                    return ` [${label.replace(/[\\[\\]]/g, '')}](${href})${more}`;
+                    return ` [${mdText(label)}](${href})${more}`;
                 }
                 if (tag === 'b' || tag === 'strong') {
                     const t = kids().trim();
@@ -1103,6 +1125,80 @@ def _extract_chat_metadata_aimode(page):
 _GOOGLE_REDIRECT_RE = re.compile(
     r'https://www\.google\.[a-z.]+/(?:goto|url)\?[^)\s]+'
 )
+# The regex only finds candidates; _is_google_redirect is the gate before
+# any request. The host must be shaped like a Google search host AND be
+# exactly the host of the page being extracted (www.google.com, or the
+# country domain Google served), so neither a lookalike such as
+# www.google.evil.com nor a Google-shaped domain Google does not own is
+# ever contacted.
+_GOOGLE_HOST_RE = re.compile(r'www\.google\.(?:[a-z]{2,3}|(?:co|com)\.[a-z]{2})')
+
+
+def _is_google_redirect(href, page_host):
+    """True only for https://<page_host>/goto or /url, page_host being Google."""
+    try:
+        parsed = urlparse(href)
+    except ValueError:
+        return False
+    return (parsed.scheme == 'https'
+            and _GOOGLE_HOST_RE.fullmatch(page_host or '') is not None
+            and parsed.hostname == page_host
+            and parsed.port is None
+            and parsed.path in ('/goto', '/url'))
+
+
+_MD_URL_UNSAFE = re.compile(r'[()\[\]<>\s"\\`]')
+
+
+def _safe_href(href):
+    """Return href ready for a markdown link target, or '' if unsafe.
+
+    Only http(s) URLs with a hostname pass. Characters that can end or
+    reshape a markdown link - ( ) [ ] < > quotes, backslash, backtick and
+    whitespace - are percent-encoded, so a URL such as
+    "https://a.b/x)[y](javascript:...)" cannot smuggle a second link in.
+    Encoded URLs still open the same page.
+    """
+    try:
+        parsed = urlparse(href)
+    except ValueError:
+        return ''
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return ''
+    return _MD_URL_UNSAFE.sub(
+        lambda m: ''.join(f'%{b:02X}' for b in m.group(0).encode('utf-8')),
+        href,
+    )
+
+
+def _is_google_interstitial(url, page_host):
+    """True when a redirect lands on Google itself instead of a source.
+
+    When Google rate-limits or wants cookie consent, /goto can answer
+    with its own "unusual traffic" (/sorry) or consent page. Saving that
+    as the cited source would be a silent lineage error, so it counts as
+    a failed lookup. Other Google sites (developers.google.com, ...) are
+    real sources and pass.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or ''
+    return (host == page_host
+            or host.startswith('consent.google.')
+            or parsed.path.startswith('/sorry'))
+
+
+def _md_text(text):
+    """Make third-party text safe as a markdown link label.
+
+    Cited page titles come from arbitrary sites. Collapse whitespace to
+    one line, turn [ ] into ( ) so the label cannot close early, and
+    escape < > and backticks so no raw HTML or code span survives. Same
+    rules as the page-side mdText.
+    """
+    text = re.sub(r'\s+', ' ', text).strip()
+    text = text.replace('[', '(').replace(']', ')')
+    return (text.replace('<', '&lt;').replace('>', '&gt;')
+            .replace('`', "'"))
 
 
 def _resolve_google_redirect(page, href):
@@ -1111,23 +1207,31 @@ def _resolve_google_redirect(page, href):
     Asks Google for the redirect with following turned off and reads the
     Location header - the same answer a click gets, without visiting the
     target site. Uses the page's own request context, so it carries the
-    browser profile's cookies. On any failure the redirect URL itself is
-    returned: it still works when clicked, so lineage is kept.
+    browser profile's cookies - the same ones a click would send, and only
+    ever to the Google host the page itself came from. On any failure the
+    redirect URL itself is returned: it still works when clicked, so
+    lineage is kept.
     """
-    parsed = urllib.parse.urlparse(href)
-    params = urllib.parse.parse_qs(parsed.query)
+    page_host = urlparse(page.url).hostname
+    if not _is_google_redirect(href, page_host):
+        return href
+    params = parse_qs(urlparse(href).query)
     for key in ('q', 'url'):
         val = (params.get(key) or [''])[0]
-        if val.startswith(('http://', 'https://')):
-            return val
+        if _safe_href(val):
+            return _safe_href(val)
     try:
         resp = page.request.get(href, max_redirects=0, timeout=15000)
         loc = resp.headers.get('location', '')
-        if loc.startswith(('http://', 'https://')):
-            return loc
+        if (resp.status in (301, 302, 303, 307, 308) and _safe_href(loc)
+                and not _is_google_interstitial(loc, page_host)):
+            return _safe_href(loc)
     except Exception:
         pass
     return href
+
+
+_RESOLVE_BUDGET_SECS = 60
 
 
 def _resolve_aimode_links(page, messages):
@@ -1139,16 +1243,28 @@ def _resolve_aimode_links(page, messages):
     "Sources" list (title, link, site) so the export keeps the full
     citation trail Google showed, not only the chips that fit inline.
     """
+    page_host = urlparse(page.url).hostname
     hrefs = set()
     for msg in messages:
-        hrefs.update(_GOOGLE_REDIRECT_RE.findall(msg.get('content', '')))
+        hrefs.update(h for h in _GOOGLE_REDIRECT_RE.findall(
+            msg.get('content', '')) if _is_google_redirect(h, page_host))
         for src in msg.get('sources') or []:
-            if _GOOGLE_REDIRECT_RE.fullmatch(src['href']):
+            if _is_google_redirect(src['href'], page_host):
                 hrefs.add(src['href'])
     resolved = {}
     if hrefs:
         print(f"   Resolving {len(hrefs)} Google redirect links...")
-        resolved = {h: _resolve_google_redirect(page, h) for h in hrefs}
+        # Bounded: a dead network or a throttled session must not hold
+        # the run for 15 s per link. Stop after 3 failures in a row or
+        # once the overall budget is spent; the rest stay as redirects.
+        deadline = time.monotonic() + _RESOLVE_BUDGET_SECS
+        fails_in_row = 0
+        for h in sorted(hrefs):
+            if fails_in_row >= 3 or time.monotonic() > deadline:
+                resolved[h] = h
+                continue
+            resolved[h] = _resolve_google_redirect(page, h)
+            fails_in_row = fails_in_row + 1 if resolved[h] == h else 0
         failed = sum(1 for h, r in resolved.items() if h == r)
         if failed:
             print(f"   ⚠️  {failed} links kept as Google redirects "
@@ -1161,15 +1277,18 @@ def _resolve_aimode_links(page, messages):
 
     for msg in messages:
         msg['content'] = fix(msg.get('content', ''))
-        sources = msg.get('sources') or []
-        for src in sources:
-            src['href'] = resolved.get(src['href'], src['href'])
+        sources = []
+        for src in msg.get('sources') or []:
+            href = _safe_href(resolved.get(src['href'], src['href']))
+            if href:
+                sources.append({'title': src['title'], 'href': href})
+        msg['sources'] = sources
         if sources:
             lines = ['', '**Sources**', '']
             for n, src in enumerate(sources, 1):
-                site = urllib.parse.urlparse(src['href']).netloc
+                site = urlparse(src['href']).netloc
                 site = site[4:] if site.startswith('www.') else site
-                title = src['title'].replace('[', '(').replace(']', ')')
+                title = _md_text(src['title'])
                 lines.append(f"{n}. [{title}]({src['href']}) - {site}")
             msg['content'] = msg['content'].rstrip() + '\n' + '\n'.join(lines)
     return messages
@@ -1383,7 +1502,9 @@ def fetch_chat(url, format_type='markdown', work_dir=None,
         # Extract data
         messages = extract_messages(page)
         postprocess = PROVIDERS[provider].get("postprocess")
-        if postprocess:
+        # PDF output is already written above and never uses the
+        # messages, so the link step would only add network time.
+        if postprocess and format_type != 'pdf':
             messages = postprocess(page, messages)
         print("📦 Extracting artifacts...")
         artifacts = _extract_artifacts(page)

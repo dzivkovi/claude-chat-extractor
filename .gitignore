@@ -52,4 +52,3 @@ work/
 
 # Claude Code per-machine settings (agent permissions; not part of the tool)
 .claude/settings.json
-.claude/settings.local.json
