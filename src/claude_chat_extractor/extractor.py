@@ -21,6 +21,7 @@ import argparse
 import json
 import re
 import shutil
+import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -35,7 +36,7 @@ try:
     __version__ = _pkg_meta["Version"]
     __description__ = _pkg_meta["Summary"]
 except (ImportError, PackageNotFoundError):
-    __version__ = "1.8.0"
+    __version__ = "1.9.0"
     __description__ = (
         "Extract and consolidate shared Claude, Gemini, ChatGPT, "
         "and Google AI Mode conversations"
@@ -830,7 +831,34 @@ def _extract_messages_aimode(page):
                 if (cs.display === 'none' || cs.visibility === 'hidden') {
                     return true;
                 }
+                // Screen-reader-only text (the "visually hidden" clip
+                // pattern): Google wraps its highlighted direct answer in
+                // "[Highlight start]" / "[Highlight end]" spans that are
+                // clipped to 0x0 on screen. A reader never sees them.
+                if (cs.position === 'absolute'
+                    && (/rect\\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\\)/
+                            .test(cs.clip)
+                        || (parseFloat(cs.width) <= 1
+                            && parseFloat(cs.height) <= 1
+                            && cs.overflow === 'hidden'))) {
+                    return true;
+                }
+                // Non-<button> buttons: the "N sites" source-count pill
+                // that otherwise leaks a bare "+3" into the transcript.
+                if (el.getAttribute('role') === 'button') return true;
                 return false;
+            };
+
+            // Absolute URL of a link. AI Mode hands logged-out viewers
+            // relative "/goto?url=<opaque token>" redirectors instead of
+            // the real destination; a.href makes them absolute so they
+            // stay clickable, and the Python side then resolves them to
+            // the real URL (see _resolve_google_redirects).
+            const absHref = (a) => {
+                const raw = a.getAttribute('href') || '';
+                if (!raw || raw.startsWith('#')
+                    || raw.startsWith('javascript:')) return '';
+                return a.href || '';
             };
 
             const tableToMd = (tbl) => {
@@ -892,16 +920,22 @@ def _extract_messages_aimode(page):
                     const items = [...node.children]
                         .filter(c => c.tagName.toLowerCase() === 'li');
                     const indent = '  '.repeat(ctx.listDepth);
-                    const lines = items.map((li, idx) => {
+                    // Empty <li> (a placeholder Google renders around
+                    // chips) would otherwise print as a bare "-".
+                    const bodies = items
+                        .filter(li => !skipEl(li))
+                        .map(li => serializeChildren(
+                            li, {listDepth: ctx.listDepth + 1}).trim())
+                        .filter(b => b);
+                    const lines = bodies.map((body, idx) => {
                         const marker = tag === 'ol' ? `${idx + 1}. ` : '- ';
-                        return serializeChildren(li, {listDepth: ctx.listDepth + 1})
-                            .trim().split('\\n')
+                        return body.split('\\n')
                             .map((l, j) => j === 0
                                 ? indent + marker + l
                                 : indent + '  ' + l)
                             .join('\\n');
                     });
-                    return '\\n' + lines.join('\\n') + '\\n';
+                    return lines.length ? '\\n' + lines.join('\\n') + '\\n' : '';
                 }
                 if (tag === 'pre') {
                     return '\\n```\\n'
@@ -913,11 +947,25 @@ def _extract_messages_aimode(page):
                     return t ? '`' + t + '`' : '';
                 }
                 if (tag === 'a') {
-                    const href = node.getAttribute('href') || '';
+                    const href = absHref(node);
                     const t = kids().trim();
-                    // Icon-only citation links have no text - drop them.
-                    if (!t) return '';
-                    return href.startsWith('http') ? `[${t}](${href})` : t;
+                    if (t) return href ? `[${t}](${href})` : t;
+                    // Inline citation chip: an icon-only <a> whose only
+                    // name is its aria-label ("Medium · Sanjeeb Panda").
+                    // Its sibling <button> says how many more sources the
+                    // chip folds away ("... (+2) - Related results");
+                    // those land in the per-answer Sources list.
+                    const label = (node.getAttribute('aria-label') || '')
+                        .trim();
+                    if (!label || !href) return '';
+                    let more = '';
+                    const sib = node.nextElementSibling;
+                    if (sib) {
+                        const m = (sib.getAttribute('aria-label') || '')
+                            .match(/\\(\\+(\\d+)\\)/);
+                        if (m) more = ` +${m[1]}`;
+                    }
+                    return ` [${label.replace(/[\\[\\]]/g, '')}](${href})${more}`;
                 }
                 if (tag === 'b' || tag === 'strong') {
                     const t = kids().trim();
@@ -945,6 +993,49 @@ def _extract_messages_aimode(page):
                     .replace(/(\\s*---)+\\s*$/, '')
                     .trim();
 
+            // Google sometimes renders an answer twice back to back in
+            // the same turn (seen on the first answer of a share page,
+            // both copies visible). Collapse an exact X + X repeat.
+            const dedupeRepeat = (t) => {
+                let i = t.indexOf('\\n\\n');
+                while (i !== -1) {
+                    if (t.slice(0, i).trim() === t.slice(i + 2).trim()) {
+                        return t.slice(0, i).trim();
+                    }
+                    i = t.indexOf('\\n\\n', i + 2);
+                }
+                return t;
+            };
+
+            // Every source Google cited for one answer. The right-hand
+            // "rhs-col" carousel holds all of them - including the cards
+            // folded behind "Show all", which are display:none but still
+            // in the DOM, so this read deliberately ignores visibility.
+            // Each card's <a> carries the page title in aria-label. Inline
+            // chip links from the answer body are merged in, in case a
+            // cited page is missing from the carousel.
+            const collectSources = (el, main) => {
+                const seen = new Set();
+                const out = [];
+                const add = (a, fallbackTitle) => {
+                    const href = absHref(a);
+                    if (!href || seen.has(href)) return;
+                    const title = ((a.getAttribute('aria-label') || '')
+                        .trim() || fallbackTitle || '').replace(/\\s+/g, ' ');
+                    if (!title) return;
+                    seen.add(href);
+                    out.push({title: title, href: href});
+                };
+                const rhs = el.querySelector('[data-container-id="rhs-col"]');
+                if (rhs) rhs.querySelectorAll('a[href]').forEach(a => add(a));
+                if (main) {
+                    main.querySelectorAll('a[href][aria-label]').forEach(a => {
+                        if (!(a.innerText || '').trim()) add(a);
+                    });
+                }
+                return out;
+            };
+
             const messages = [];
             // h2 (user) and [data-subtree=aimc] (assistant) alternate in
             // document order; reading them together preserves the turn
@@ -964,11 +1055,14 @@ def _extract_messages_aimode(page):
                     // The answer lives in the "main-col" container; the
                     // sibling "rhs-col" holds the sources carousel (cards
                     // of truncated snippets), which is UI, not transcript.
-                    const root =
-                        el.querySelector('[data-container-id="main-col"]') || el;
-                    const text = toMarkdown(root);
+                    const main =
+                        el.querySelector('[data-container-id="main-col"]');
+                    const text = dedupeRepeat(toMarkdown(main || el));
                     if (text.length > 10) {
-                        messages.push({index: i, role: 'assistant', content: text});
+                        messages.push({
+                            index: i, role: 'assistant', content: text,
+                            sources: collectSources(el, main),
+                        });
                     }
                 }
             });
@@ -1000,6 +1094,85 @@ def _extract_chat_metadata_aimode(page):
             return {title: title, createdRaw: null};
         }
     """)
+
+
+# Google's outbound-link redirectors. "/goto?url=<token>" carries an
+# opaque, server-side token (introduced late 2026 for AI Mode; logged-out
+# viewers get it on almost every citation), so only Google can say where
+# it points. "/url?q=<real url>" is the older form and decodes locally.
+_GOOGLE_REDIRECT_RE = re.compile(
+    r'https://www\.google\.[a-z.]+/(?:goto|url)\?[^)\s]+'
+)
+
+
+def _resolve_google_redirect(page, href):
+    """Return the real destination of one Google redirect link.
+
+    Asks Google for the redirect with following turned off and reads the
+    Location header - the same answer a click gets, without visiting the
+    target site. Uses the page's own request context, so it carries the
+    browser profile's cookies. On any failure the redirect URL itself is
+    returned: it still works when clicked, so lineage is kept.
+    """
+    parsed = urllib.parse.urlparse(href)
+    params = urllib.parse.parse_qs(parsed.query)
+    for key in ('q', 'url'):
+        val = (params.get(key) or [''])[0]
+        if val.startswith(('http://', 'https://')):
+            return val
+    try:
+        resp = page.request.get(href, max_redirects=0, timeout=15000)
+        loc = resp.headers.get('location', '')
+        if loc.startswith(('http://', 'https://')):
+            return loc
+    except Exception:
+        pass
+    return href
+
+
+def _resolve_aimode_links(page, messages):
+    """Replace Google redirect links with real URLs; add a Sources list.
+
+    Runs after _extract_messages_aimode, while the browser is still open.
+    Each distinct redirect is resolved once. The per-answer `sources`
+    collected in the page are written under the answer as a numbered
+    "Sources" list (title, link, site) so the export keeps the full
+    citation trail Google showed, not only the chips that fit inline.
+    """
+    hrefs = set()
+    for msg in messages:
+        hrefs.update(_GOOGLE_REDIRECT_RE.findall(msg.get('content', '')))
+        for src in msg.get('sources') or []:
+            if _GOOGLE_REDIRECT_RE.fullmatch(src['href']):
+                hrefs.add(src['href'])
+    resolved = {}
+    if hrefs:
+        print(f"   Resolving {len(hrefs)} Google redirect links...")
+        resolved = {h: _resolve_google_redirect(page, h) for h in hrefs}
+        failed = sum(1 for h, r in resolved.items() if h == r)
+        if failed:
+            print(f"   ⚠️  {failed} links kept as Google redirects "
+                  "(could not resolve; they still work when clicked)")
+
+    def fix(text):
+        return _GOOGLE_REDIRECT_RE.sub(
+            lambda m: resolved.get(m.group(0), m.group(0)), text
+        )
+
+    for msg in messages:
+        msg['content'] = fix(msg.get('content', ''))
+        sources = msg.get('sources') or []
+        for src in sources:
+            src['href'] = resolved.get(src['href'], src['href'])
+        if sources:
+            lines = ['', '**Sources**', '']
+            for n, src in enumerate(sources, 1):
+                site = urllib.parse.urlparse(src['href']).netloc
+                site = site[4:] if site.startswith('www.') else site
+                title = src['title'].replace('[', '(').replace(']', ')')
+                lines.append(f"{n}. [{title}]({src['href']}) - {site}")
+            msg['content'] = msg['content'].rstrip() + '\n' + '\n'.join(lines)
+    return messages
 
 
 # url_prefixes is a tuple because one provider can own several share
@@ -1039,6 +1212,9 @@ PROVIDERS = {
         "extract_messages": _extract_messages_aimode,
         "extract_metadata": _extract_chat_metadata_aimode,
         "label": "Google AI Mode",
+        # Runs while the browser is still open: resolves /goto redirect
+        # links to real URLs and appends each answer's Sources list.
+        "postprocess": _resolve_aimode_links,
     },
 }
 
@@ -1206,6 +1382,9 @@ def fetch_chat(url, format_type='markdown', work_dir=None,
 
         # Extract data
         messages = extract_messages(page)
+        postprocess = PROVIDERS[provider].get("postprocess")
+        if postprocess:
+            messages = postprocess(page, messages)
         print("📦 Extracting artifacts...")
         artifacts = _extract_artifacts(page)
         print(f"   Found {len(artifacts)} code artifacts")

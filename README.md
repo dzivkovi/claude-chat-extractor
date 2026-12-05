@@ -28,6 +28,10 @@ Your 200k token conversation becomes ~50k tokens (75% reduction) while preservin
 
 **Note:** This tool extracts from Claude shared chat URLs and is designed for continuing conversations in Claude Desktop. Gemini share URLs (`gemini.google.com/share/...` and the short-link form `share.gemini.google/...`) are also supported — see [Gemini support](#gemini-support-experimental) below. ChatGPT (`chatgpt.com/share/...`) and Google AI Mode (`share.google/aimode/...`) are supported too — see [Google AI Mode support](#google-ai-mode-support-experimental).
 
+## What's new in v1.9.0
+
+**Google AI Mode exports now keep their source links.** Google started hiding search-result URLs behind `/goto` redirects for visitors who are not signed in, so v1.8.0 exports had the answer text but none of the links. v1.9.0 resolves each redirect to the real URL, writes inline citations as named links, and adds a numbered Sources list under every answer, so a conversation handed to another model keeps its full trail back to the cited pages. Details in [Google's `/goto` links](#googles-goto-links-why-v180-exports-had-no-links). Claude, Gemini and ChatGPT extraction is unchanged.
+
 ## Why Patchright? (Cloudflare Bot Detection)
 
 In early 2025, Anthropic adopted stronger Cloudflare bot detection on `claude.ai`, including Turnstile challenges and CDP (Chrome DevTools Protocol) fingerprinting. This was in response to large-scale scraping activity, where third-party AI providers were using proxies and automated browsers to harvest training data from Claude conversations.
@@ -74,7 +78,7 @@ claude-chat-extractor --version
 Prints the installed version and description, for example:
 
 ```text
-claude-chat-extractor 1.8.0
+claude-chat-extractor 1.9.0
 Extract and consolidate shared Claude, Gemini, ChatGPT, and Google AI Mode conversations
 ```
 
@@ -189,7 +193,27 @@ Two consequences worth knowing:
 - **Only the `share.google/aimode/` form is auto-detected.** If you paste the post-redirect `google.com/search?...` URL instead, the mode lives in a query parameter (`udm=50`) that prefix matching cannot see, so pass `--provider aimode` explicitly.
 - **No chat date exists anywhere on the page,** so the filename date falls back to the day you ran the tool (same as Claude).
 
-Answers are serialized DOM → markdown, so tables, nested lists, bold/italic, links and section headings survive. AI Mode marks its section titles as ARIA headings (`<div role="heading" aria-level="3">`) rather than `<h3>`, and those become real markdown headings. Three pieces of live UI are stripped rather than transcribed: the inline citation chips ("Related results" buttons and their icon-only links), the per-answer share widget (`role="dialog"` with its "Share public link" heading and copy box), and the collapsed feedback panel (rating chips plus the Google privacy blurb). The sources carousel at the end of an answer is also dropped — it lives in the page's `rhs-col` container and its cards carry only truncated snippets.
+Answers are serialized DOM → markdown, so tables, nested lists, bold/italic, links and section headings survive. AI Mode marks its section titles as ARIA headings (`<div role="heading" aria-level="3">`) rather than `<h3>`, and those become real markdown headings. Live UI is stripped rather than transcribed: the per-answer share widget (`role="dialog"` with its "Share public link" heading and copy box), the collapsed feedback panel (rating chips plus the Google privacy blurb), screen-reader-only "[Highlight start]" markers, and the "N sites" pill. An answer Google renders twice in a row is written once.
+
+**Source links (v1.9.0).** Every citation is kept, so an export carries the full trail back to the pages Google drew on:
+
+- Inline citation chips become links named after the source, e.g. `[Medium · Sanjeeb Panda](https://medium.com/...) +2`, where `+2` is the number of further sources the chip folds away.
+- Each answer ends with a numbered **Sources** list read from the `rhs-col` carousel, including the cards hidden behind "Show all".
+- When the browser is not signed in to Google, almost every link on the page is a `/goto?url=<token>` redirect whose token only Google can decode. The tool asks Google where each one points (with redirects turned off, so the target site is never visited) and writes the real URL; YouTube links keep their `&t=` timestamp. A link that cannot be resolved is kept as the redirect, which still works when clicked, and the run prints how many.
+
+### Google's `/goto` links (why v1.8.0 exports had no links)
+
+Google now hides the real destination of search links from visitors who are not signed in. Instead of `https://medium.com/...`, the page carries `/goto?url=<token>`, and the token cannot be decoded outside Google. This is not specific to AI Mode. One query compared side by side in December 2026:
+
+| Google page | Not signed in | Signed in |
+| --- | --- | --- |
+| Web results | 40 of 40 links are `/goto` | 0 `/goto` (direct links) |
+| "Web" tab (`udm=14`) | 19 of 19 `/goto` | not compared |
+| News | 9 of 9 `/goto` | not compared |
+| AI Overview on a normal search | 15 `/goto` | 15 direct |
+| AI Mode share page | 87 of 108 `/goto` | all direct |
+
+The extractor's browser profile is not signed in to Google, so v1.8.0 saw only redirects and kept the link text without its URL. It also dropped the citation chips, which have no visible text. v1.9.0 resolves the redirects and keeps every citation, as described above. If you sign in to Google once in the extractor's browser window, Google serves direct links and the resolve step has nothing to do. Either way works.
 
 **Why "experimental":** every CSS class on a Google search page is an obfuscated build artifact that rotates without notice, so the skip rules here are deliberately semantic (tag name, `role`, `aria-hidden`, computed visibility) rather than class-based. Even so, Google can rename `data-subtree="aimc"` or restructure the turn markers at any time. If a run returns 0 messages, the fix is in `_extract_messages_aimode` in [src/claude_chat_extractor/extractor.py](src/claude_chat_extractor/extractor.py).
 
