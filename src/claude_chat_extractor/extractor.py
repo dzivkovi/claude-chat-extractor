@@ -36,7 +36,7 @@ try:
     __version__ = _pkg_meta["Version"]
     __description__ = _pkg_meta["Summary"]
 except (ImportError, PackageNotFoundError):
-    __version__ = "1.9.1"
+    __version__ = "1.9.2"
     __description__ = (
         "Extract and consolidate shared Claude, Gemini, ChatGPT, "
         "and Google AI Mode conversations"
@@ -257,26 +257,30 @@ def _extract_chat_metadata_claude(page):
 def _extract_chat_metadata_gemini(page):
     """Extract chat title and creation date from a Gemini share page.
 
-    Gemini's <.share-title-section> contains the title (in <strong>),
-    the share URL, then two visible date lines:
+    The conversation <header> (Dec 2026 layout; <.share-title-section>
+    before that) contains the title, the share URL, then two date lines:
       "Created with [tier] April 8, 2026 at 07:24 PM"
       "Published April 11, 2026 at 07:02 PM"
+    The tier can be several words ("Deeper analysis"), and the second
+    line can start with a bullet.
     We capture the raw "Created" text and parse to ISO Python-side.
     """
     return page.evaluate("""
         () => {
-            const section = document.querySelector('.share-title-section');
+            const section = document.querySelector(
+                '[data-share-viewer-island-root] article header, .share-title-section');
             let title = '';
             let createdRaw = null;
             let publishedRaw = null;
             if (section) {
-                const strongEl = section.querySelector('strong');
+                const strongEl = section.querySelector('h1')
+                    || section.querySelector('strong');
                 title = strongEl ? strongEl.textContent.trim() : '';
                 const lines = section.innerText.split('\\n').map(s => s.trim()).filter(Boolean);
                 for (const line of lines) {
-                    const cm = line.match(/^Created(?:\\s+with\\s+\\S+)?\\s+(.+)$/);
+                    const cm = line.match(/^\\W*Created\\b.*?(\\w+\\s+\\d{1,2},?\\s+\\d{4}.*)$/);
                     if (cm) createdRaw = cm[1].trim();
-                    const pm = line.match(/^Published\\s+(.+)$/);
+                    const pm = line.match(/^\\W*Published\\s+(.+)$/);
                     if (pm) publishedRaw = pm[1].trim();
                 }
             }
@@ -463,10 +467,17 @@ def _extract_messages_claude(page):
 def _extract_messages_gemini(page):
     """Extract conversation messages from a Gemini share page.
 
-    Gemini share pages wrap each Q/A pair in a <share-turn-viewer> custom
-    element containing one <user-query-content> and one <response-container>
-    (which holds a <message-content>). The "You said" prefix in user text is
-    an a11y label concatenated into innerText — strip it.
+    Since Dec 2026 a share page is a list of <section> elements marked
+    data-test-id="user-query" / "model-response". Every class name is a
+    build artifact, so only data-* attributes, roles and tag names are
+    used. Gemini marks its own UI bits (list markers, menus, table
+    dividers) with data-hide-from-message-actions, which keeps them out
+    of its "Copy response" button; we skip the same elements.
+
+    The previous layout (<share-turn-viewer> holding <user-query-content>
+    and <message-content>) is still read when no such section exists, in
+    case Google serves it again. There, "You said" is an a11y label
+    concatenated into innerText — strip it.
 
     Responses are serialized DOM -> markdown rather than read via innerText:
     innerText flattens headings/lists/bold to plain text, drops code-fence
@@ -477,7 +488,7 @@ def _extract_messages_gemini(page):
     with its language label, inline code, links, bold/italic), and skips
     Gemini's decoration elements entirely.
 
-    User-side file attachments (<user-query-file-preview>) are surfaced as
+    User-side file attachments are surfaced as
     an "[Attachment: name]" / "[Attached image: url]" manifest appended to
     the user message — the share page doesn't expose file contents, but
     the image URLs (lh3.googleusercontent.com) remain fetchable and named
@@ -516,6 +527,22 @@ def _extract_messages_gemini(page):
                 return '';
             };
 
+            // Dec 2026 code block: one or more <pre>, each inside a region
+            // whose aria-label is the language ("Python"). Blocks Gemini
+            // ran itself carry a second <pre> with the program output.
+            const islandCodeToMd = (cb) =>
+                [...cb.querySelectorAll('pre')].map(pre => {
+                    const isOutput = !!pre.querySelector('[data-testid^="code-output"]');
+                    const region = pre.closest('[role="region"]');
+                    const label = region ? region.getAttribute('aria-label') : '';
+                    // "Code snippet" is Gemini's label for "no language".
+                    const lang = isOutput || label === 'Code snippet'
+                        ? '' : fenceLang(label);
+                    return (isOutput ? '\\nCode output:\\n' : '')
+                        + '\\n```' + lang + '\\n'
+                        + pre.textContent.replace(/\\n+$/, '') + '\\n```\\n';
+                }).join('');
+
             const codeBlockToMd = (cb) => {
                 const pre = cb.querySelector('pre');
                 const code = (pre ? pre.textContent : cb.textContent) || '';
@@ -526,9 +553,9 @@ def _extract_messages_gemini(page):
             const tableToMd = (tbl) => {
                 const rows = [...tbl.querySelectorAll('tr')].map(tr =>
                     [...tr.querySelectorAll('th,td')].map(c =>
-                        (c.innerText || '').trim()
+                        serializeChildren(c).trim()
                             .replace(/\\|/g, '\\\\|')
-                            .replace(/\\n+/g, ' ')
+                            .replace(/\\s*\\n\\s*/g, ' ')
                     )
                 );
                 if (!rows.length) return '';
@@ -540,30 +567,51 @@ def _extract_messages_gemini(page):
                 return '\\n' + lines.join('\\n') + '\\n';
             };
 
-            function serializeChildren(node, ctx) {
-                return [...node.childNodes].map(n => serialize(n, ctx)).join('');
+            function serializeChildren(node) {
+                return [...node.childNodes].map(serialize).join('');
             }
 
-            function serialize(node, ctx) {
+            function serialize(node) {
                 if (node.nodeType === 3) {
                     return node.textContent.replace(/\\s+/g, ' ');
                 }
                 if (node.nodeType !== 1) return '';
                 const tag = node.tagName.toLowerCase();
                 if (SKIP_TAGS.has(tag)) return '';
+                if (node.hasAttribute('data-hide-from-message-actions')) return '';
+                // KaTeX renders each formula twice (MathML + visual HTML);
+                // data-math holds the original LaTeX once.
+                if (node.hasAttribute('data-math')) {
+                    const tex = node.getAttribute('data-math').trim();
+                    return tag === 'div'
+                        ? '\\n$$\\n' + tex + '\\n$$\\n' : '$' + tex + '$';
+                }
+                if (node.dataset.testid === 'code-block') return islandCodeToMd(node);
+                // Some answers are only a generated image; without this
+                // line the whole turn would vanish from the export.
+                if (node.dataset.testid === 'image-media-container') {
+                    const img = node.querySelector('img');
+                    const alt = img ? (img.getAttribute('alt') || '').trim() : '';
+                    return '\\n[Image' + (alt ? ': ' + alt.replace(/\\s+/g, ' ') : '') + ']\\n';
+                }
                 if (tag === 'code-block') return codeBlockToMd(node);
                 if (tag === 'table') return tableToMd(node);
                 if (tag === 'br') return '\\n';
                 if (tag === 'hr') return '\\n---\\n';
                 if (tag === 'img') return '';
 
-                const kids = () => serializeChildren(node, ctx);
+                const kids = () => serializeChildren(node);
 
                 if (/^h[1-6]$/.test(tag)) {
                     const level = parseInt(tag[1], 10);
                     return '\\n' + '#'.repeat(level) + ' ' + kids().trim() + '\\n';
                 }
                 if (tag === 'p') return '\\n' + kids().trim() + '\\n';
+                // A div holding bare text (an image caption) is its own block.
+                if (tag === 'div' && [...node.childNodes].some(
+                        n => n.nodeType === 3 && n.textContent.trim())) {
+                    return '\\n' + kids().trim() + '\\n';
+                }
                 if (tag === 'blockquote') {
                     const inner = kids().trim().split('\\n')
                         .map(l => '> ' + l).join('\\n');
@@ -572,14 +620,16 @@ def _extract_messages_gemini(page):
                 if (tag === 'ul' || tag === 'ol') {
                     const items = [...node.children]
                         .filter(c => c.tagName.toLowerCase() === 'li');
-                    const indent = '  '.repeat(ctx.listDepth);
+                    const first = tag === 'ol' ? node.start : 0;
+                    // Continuation lines (nested lists included) are padded
+                    // by the marker width at each level.
                     const lines = items.map((li, idx) => {
-                        const marker = tag === 'ol' ? `${idx + 1}. ` : '- ';
-                        return serializeChildren(li, {listDepth: ctx.listDepth + 1})
-                            .trim().split('\\n')
-                            .map((l, j) => j === 0
-                                ? indent + marker + l
-                                : indent + '  ' + l)
+                        const marker = tag === 'ol' ? `${first + idx}. ` : '- ';
+                        const pad = ' '.repeat(marker.length);
+                        return marker + serializeChildren(li).trim()
+                            .replace(/\\n{2,}(?=\\s*(?:-|\\d+\\.) )/g, '\\n')
+                            .split('\\n')
+                            .map((l, j) => j && l ? pad + l : l)
                             .join('\\n');
                     });
                     return '\\n' + lines.join('\\n') + '\\n';
@@ -611,12 +661,68 @@ def _extract_messages_gemini(page):
             }
 
             const toMarkdown = (root) =>
-                serializeChildren(root, {listDepth: 0})
+                serializeChildren(root)
                     .replace(/[ \\t]+\\n/g, '\\n')
                     .replace(/\\n{3,}/g, '\\n\\n')
                     .trim();
 
             const messages = [];
+
+            // Uploads sit next to the prompt bubble: images as <img>, files
+            // as a name plus an optional status ("This file has been removed").
+            const attachmentLines = (section) => {
+                const bubble = section.querySelector('[data-testid="user-prompt-bubble"]');
+                const actions = section.querySelector('[data-testid="user-turn-actions"]');
+                const anchor = bubble || actions;
+                const row = anchor ? anchor.parentElement : section;
+                const lines = [];
+                for (const el of row.children) {
+                    if (el === bubble || el === actions) continue;
+                    const imgs = [...el.querySelectorAll('img')];
+                    imgs.forEach(img => lines.push(
+                        '[Attached image: ' + (img.getAttribute('src') || '') + ']'));
+                    const parts = [];
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    let n;
+                    while ((n = walker.nextNode())) {
+                        const t = n.textContent.trim();
+                        if (t && !n.parentElement.closest('[aria-hidden="true"],style')) {
+                            parts.push(t);
+                        }
+                    }
+                    if (parts.length) {
+                        lines.push('[Attachment: ' + parts.join(' - ') + ']');
+                    }
+                }
+                return lines;
+            };
+
+            const sections = document.querySelectorAll(
+                '[data-test-id="user-query"], [data-test-id="model-response"]');
+            sections.forEach((section, i) => {
+                const isUser = section.dataset.testId === 'user-query';
+                let text;
+                if (isUser) {
+                    const el = section.querySelector('[data-testid="user-prompt-content"]');
+                    text = [
+                        el ? (el.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim() : '',
+                        attachmentLines(section).join('\\n'),
+                    ].filter(Boolean).join('\\n\\n');
+                } else {
+                    text = toMarkdown(
+                        section.querySelector('[data-model-response-turn-id]') || section);
+                }
+                if (text) {
+                    messages.push({
+                        index: i,
+                        role: isUser ? 'user' : 'assistant',
+                        content: text,
+                    });
+                }
+            });
+            if (sections.length) return messages;
+
+            // Layout before Dec 2026.
             const turns = document.querySelectorAll('share-turn-viewer');
 
             turns.forEach((turn, i) => {
@@ -720,8 +826,8 @@ def _extract_artifacts(page):
     Fence language detection, in order:
       1. a 'language-<name>' class token on the <code> element
          (Claude, ChatGPT, most highlighters);
-      2. Gemini's <code-block> header label — a bare text span
-         ("Bash", "Python") outside the <pre>;
+      2. Gemini's label: the aria-label of the region around the <pre>
+         (Dec 2026 layout), or the <code-block> header text before that;
       3. 'text'.
     The result is validated against a conservative charset so the
     markdown fence never inherits framework class soup like
@@ -738,12 +844,19 @@ def _extract_artifacts(page):
             };
 
             codeBlocks.forEach((block, i) => {
+                // Program output Gemini shows under code it ran itself.
+                if ((block.dataset.testid || '').startsWith('code-output')) return;
                 const code = block.textContent;
                 if (code && code.length > 50) {
                     let language = null;
                     const m = (block.className || '').toString()
                         .match(/language-([A-Za-z0-9_+#.-]{1,20})/);
                     if (m) language = validLang(m[1]);
+                    if (!language && block.closest('[data-testid="code-block"]')) {
+                        const region = block.closest('[role="region"]');
+                        const label = region ? region.getAttribute('aria-label') : '';
+                        if (label !== 'Code snippet') language = validLang(label);
+                    }
                     if (!language) {
                         const cb = block.closest('code-block');
                         if (cb) {
@@ -1526,6 +1639,14 @@ def fetch_chat(url, format_type='markdown', work_dir=None,
             print("   ⚠️  Hidden file attachments detected — share page "
                   "redacts file content; download separately if needed.")
 
+        # Shown when nothing was extracted, e.g. "This shared link isn't
+        # available", so a dead link is not mistaken for a layout change.
+        page_text = ''
+        if not messages:
+            page_text = ' '.join(
+                page.evaluate("document.body.innerText || ''").split()
+            )[:200]
+
         context.close()
 
         metadata = {
@@ -1541,6 +1662,7 @@ def fetch_chat(url, format_type='markdown', work_dir=None,
             'metadata': metadata,
             'chat_metadata': chat_metadata,
             'pdf_path': pdf_path,
+            'page_text': page_text,
         }
 
 
@@ -1731,6 +1853,17 @@ Examples:
         )
 
         if args.format == 'markdown':
+            # An empty export must not look like a success.
+            if not result['messages']:
+                print("\n❌ No messages found, so no file was written.")
+                if result.get('page_text'):
+                    print(f"   The page says: {result['page_text']}")
+                print("   If the chat was visible in the browser, the "
+                      "provider has changed its page layout and the "
+                      "extractor needs an update. Re-run with --keep-html "
+                      "and use the saved page to fix it.")
+                return 1
+
             consolidate_markdown(
                 url=args.url,
                 messages=result['messages'],

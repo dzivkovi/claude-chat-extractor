@@ -30,6 +30,8 @@ Your 200k token conversation becomes ~50k tokens (75% reduction) while preservin
 
 ## What's new in v1.9
 
+**v1.9.2: Gemini works again after Google's share-page redesign.** Google rebuilt the Gemini share page in December 2026, so v1.9.1 found no messages and still reported success with an empty file. v1.9.2 reads the new page, including code blocks with their language, tables, formulas (as LaTeX), generated images and the names of uploaded files. For any provider, a run that finds no messages now stops with an error, shows what the page says (for example "This shared link isn't available") and writes no file.
+
 **v1.9.1: safer link handling.** Cited page titles are escaped so they cannot inject HTML, link targets cannot break markdown, a Google "unusual traffic" or consent page is never saved as a source, and link lookups are time-bounded so a dead network cannot stall a run. Exports from a healthy run are unchanged.
 
 **v1.9.0: Google AI Mode exports now keep their source links.** Google started hiding search-result URLs behind `/goto` redirects for visitors who are not signed in, so v1.8.0 exports had the answer text but none of the links. v1.9.0 resolves each redirect to the real URL, writes inline citations as named links, and adds a numbered Sources list under every answer, so a conversation handed to another model keeps its full trail back to the cited pages. Details in [Google's `/goto` links](#googles-goto-links-why-v180-exports-had-no-links). Link handling is locked down: only real Google redirect addresses are ever contacted, and only `http`/`https` links reach the markdown. Claude, Gemini and ChatGPT extraction is unchanged.
@@ -80,7 +82,7 @@ claude-chat-extractor --version
 Prints the installed version and description, for example:
 
 ```text
-claude-chat-extractor 1.9.1
+claude-chat-extractor 1.9.2
 Extract and consolidate shared Claude, Gemini, ChatGPT, and Google AI Mode conversations
 ```
 
@@ -178,7 +180,7 @@ The output format is identical for both providers — the assistant's role label
 
 **File attachments are surfaced, not silently dropped (v1.7.0+).** Share pages don't expose uploaded file contents, but each user-side attachment now appears in the transcript as a manifest line: named file chips as `[Attachment: <name>]`, uploaded images as `[Attached image: <googleusercontent-url>]` (the URL remains fetchable from the share page's CDN).
 
-**Why "experimental":** Gemini's share pages are Angular-based with custom elements (`<share-turn-viewer>`, `<user-query-content>`, `<message-content>`) and no public selector contract. Google may rev the DOM in future builds and silently break extraction. If a Gemini run returns 0 messages, file an issue — the fix is a selector update in the `PROVIDERS` registry in [src/claude_chat_extractor/extractor.py](src/claude_chat_extractor/extractor.py).
+**Why "experimental":** Google publishes no contract for the markup of Gemini's share pages and does change it: the December 2026 redesign replaced every element the extractor relied on. The extractor now reads the `data-test-id="user-query"` and `data-test-id="model-response"` sections, and falls back to the older layout when they are absent. If a Gemini run stops with "No messages found" while the chat is visible in the browser, file an issue — the fix is a selector update in the `PROVIDERS` registry in [src/claude_chat_extractor/extractor.py](src/claude_chat_extractor/extractor.py).
 
 ## Google AI Mode support (experimental)
 
