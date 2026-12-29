@@ -24,7 +24,8 @@ import shutil
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+from xml.etree import ElementTree
 
 # Single source of truth: pyproject.toml. importlib.metadata reads the
 # installed package's metadata (populated by setuptools at build/install
@@ -36,7 +37,7 @@ try:
     __version__ = _pkg_meta["Version"]
     __description__ = _pkg_meta["Summary"]
 except (ImportError, PackageNotFoundError):
-    __version__ = "1.9.3"
+    __version__ = "1.10.0"
     __description__ = (
         "Extract and consolidate shared Claude, Gemini, ChatGPT, "
         "and Google AI Mode conversations"
@@ -579,6 +580,16 @@ def _extract_messages_gemini(page):
                 const tag = node.tagName.toLowerCase();
                 if (SKIP_TAGS.has(tag)) return '';
                 if (node.hasAttribute('data-hide-from-message-actions')) return '';
+                // An SVG with several labels is a drawing; fewer is an icon.
+                if (tag === 'svg') {
+                    const texts = [...node.querySelectorAll('text, foreignObject')]
+                        .map(t => t.textContent.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                    return texts.length > 1
+                        ? '\\n[Diagram: ' + texts.join(' | ') + ']\\n' : '';
+                }
+                if (['canvas', 'iframe', 'video', 'audio'].includes(tag)) {
+                    return '\\n[Not exported: ' + tag + ']\\n';
+                }
                 // KaTeX renders each formula twice (MathML + visual HTML);
                 // data-math holds the original LaTeX once.
                 if (node.hasAttribute('data-math')) {
@@ -872,7 +883,7 @@ def _extract_messages_chatgpt(page):
             const CHIP = '[aria-label="Sources"][role="group"], '
                 + '[role="button"][data-d-component="popover-trigger"]';
 
-            const serializer = (cites, used, codes) => {
+            const serializer = (cites, used, codes, diagrams) => {
                 let chip = 0;
                 const kids = (node) => [...node.childNodes].map(serialize).join('');
                 const block = (t) => t.trim() ? '\n' + t.trim() + '\n' : '';
@@ -898,6 +909,17 @@ def _extract_messages_chatgpt(page):
                     return ' [' + label(name) + '](' + first.url + ')' + more;
                 };
 
+                // An SVG with several labels is a drawing; fewer is an icon.
+                const cards = new Set();
+                const drawing = (svg, xml) => {
+                    const texts = [...svg.querySelectorAll('text, foreignObject')]
+                        .map(t => label(t.textContent)).filter(Boolean);
+                    if (texts.length < 2) return '';
+                    const line = '[Diagram: ' + texts.join(' | ') + ']';
+                    diagrams.push({line: line, svg: xml});
+                    return '\n' + line + '\n';
+                };
+
                 // Diagrams are images whose data: URI holds the SVG source.
                 const diagram = (img) => {
                     const src = img.getAttribute('src') || '';
@@ -908,11 +930,17 @@ def _extract_messages_chatgpt(page):
                         xml = src.slice(0, comma).includes('base64')
                             ? atob(xml) : decodeURIComponent(xml);
                     } catch (e) { return ''; }
-                    const texts = [...new DOMParser().parseFromString(xml, 'text/html')
-                        .querySelectorAll('text')]
-                        .map(t => t.textContent.replace(/\s+/g, ' ').trim())
-                        .filter(Boolean);
-                    return texts.length ? '\n[Diagram: ' + texts.join(' | ') + ']\n' : '';
+                    const svg = new DOMParser().parseFromString(xml, 'text/html')
+                        .querySelector('svg');
+                    if (!svg) return '';
+                    const drawn = drawing(svg, xml);
+                    if (drawn) return drawn;
+                    // Lines only: they connect the boxes of a card. Say so
+                    // once per card.
+                    const card = img.closest('[data-d-component="card"]') || img;
+                    if (cards.has(card)) return '';
+                    cards.add(card);
+                    return '\n[Diagram: connecting lines not exported]\n';
                 };
 
                 const table = (tbl) => {
@@ -941,7 +969,13 @@ def _extract_messages_chatgpt(page):
                                 ? '\n$$\n' + t + '\n$$\n' : '$' + t + '$';
                         }
                     }
-                    if (['button', 'svg', 'style', 'script', 'template'].includes(tag)
+                    if (tag === 'svg') {
+                        return drawing(node, new XMLSerializer().serializeToString(node));
+                    }
+                    if (['canvas', 'iframe', 'video', 'audio'].includes(tag) && !node.hidden) {
+                        return '\n[Not exported: ' + tag + ']\n';
+                    }
+                    if (['button', 'style', 'script', 'template'].includes(tag)
                         || node.hidden
                         || node.getAttribute('aria-hidden') === 'true'
                         || node.getAttribute('role') === 'status'
@@ -1054,6 +1088,7 @@ def _extract_messages_chatgpt(page):
                 if (role !== 'user' && role !== 'assistant') return;
                 const row = rows[li.id] || {};
                 let text;
+                const diagrams = [];
                 if (role === 'user') {
                     const el = li.querySelector('[data-user-message-copy]')
                         || li.querySelector('[data-user-message-bubble]');
@@ -1064,7 +1099,7 @@ def _extract_messages_chatgpt(page):
                 } else {
                     const used = [], codes = [];
                     const root = li.querySelector('[data-assistant-markdown]') || li;
-                    text = serializer(citationsOf(row.source), used, codes)(root)
+                    text = serializer(citationsOf(row.source), used, codes, diagrams)(root)
                         .replace(/[ \t]+\n/g, '\n')
                         .replace(/\n{3,}/g, '\n\n')
                         .replace(/^(- \[[ x]\] .*)\n+(?=- \[[ x]\] )/gm, '$1\n')
@@ -1095,7 +1130,9 @@ def _extract_messages_chatgpt(page):
                         ).join('\n');
                     }
                 }
-                if (text) messages.push({index: i, role: role, content: text});
+                if (text) {
+                    messages.push({index: i, role: role, content: text, diagrams: diagrams});
+                }
             });
             return messages;
         }
@@ -1740,6 +1777,123 @@ def _url_matches_provider(url, cfg):
     return any(url.startswith(p) for p in cfg["url_prefixes"])
 
 
+_SVG_NS = 'http://www.w3.org/2000/svg'
+_SVG_TAGS = {
+    'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline',
+    'polygon', 'text', 'tspan', 'defs', 'marker', 'linearGradient',
+    'radialGradient', 'stop', 'clipPath', 'title', 'desc',
+}
+_SVG_ATTRS = {
+    'width', 'height', 'viewBox', 'preserveAspectRatio', 'x', 'y', 'dx',
+    'dy', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd',
+    'points', 'transform', 'id', 'fill', 'fill-opacity', 'fill-rule',
+    'stroke', 'stroke-width', 'stroke-opacity', 'stroke-dasharray',
+    'stroke-linecap', 'stroke-linejoin', 'opacity', 'font-family',
+    'font-size', 'font-weight', 'font-style', 'text-anchor',
+    'dominant-baseline', 'offset', 'stop-color', 'stop-opacity',
+    'marker-start', 'marker-mid', 'marker-end', 'markerWidth',
+    'markerHeight', 'refX', 'refY', 'orient', 'markerUnits', 'clip-path',
+    'gradientUnits', 'gradientTransform',
+}
+
+
+def _clean_svg(source):
+    """Rebuild a drawing from allowed elements and attributes only.
+
+    The SVG comes from a page someone else shared, and a browser runs
+    scripts in an .svg file it opens. Anything not listed above is
+    dropped. Returns '' when the source is not a plain SVG document.
+    """
+    if re.search(r'<!(DOCTYPE|ENTITY)', source, re.I):
+        return ''
+    try:
+        root = ElementTree.fromstring(source)
+    except (ElementTree.ParseError, ValueError):
+        return ''
+
+    def rebuild(node):
+        if not isinstance(node.tag, str):
+            return None
+        ns, _, name = node.tag.rpartition('}')
+        if ns != '{' + _SVG_NS or name not in _SVG_TAGS:
+            return None
+        attrs = {
+            k: v for k, v in node.attrib.items()
+            if k in _SVG_ATTRS and '\\' not in v
+            and not re.search(r'url\s*\((?!#[\w-]+\))', v, re.I)
+        }
+        copy = ElementTree.Element(node.tag, attrs)
+        copy.text, copy.tail = node.text, node.tail
+        for child in node:
+            kept = rebuild(child)
+            if kept is not None:
+                copy.append(kept)
+        return copy
+
+    clean = rebuild(root)
+    if clean is None or not root.tag.endswith('}svg'):
+        return ''
+    ElementTree.register_namespace('', _SVG_NS)
+    return ElementTree.tostring(clean, encoding='unicode')
+
+
+def _save_diagrams(messages, output_file):
+    """Save each drawing as an .svg next to output_file and link it.
+
+    Returns the number saved. Each drawing goes through _clean_svg first.
+    """
+    text = output_file.read_text(encoding='utf-8')
+    saved = pos = 0
+    for diagram in (d for m in messages for d in m.get('diagrams') or []):
+        at = text.find(diagram['line'], pos)
+        svg = _clean_svg(diagram['svg'])
+        if at < 0 or not svg:
+            continue
+        saved += 1
+        path = output_file.with_name(
+            f"{output_file.stem}-diagram-{saved}.svg")
+        path.write_text(svg, encoding='utf-8')
+        end = at + len(diagram['line'])
+        link = f"\n\n![Diagram {saved}]({quote(path.name)})"
+        text = text[:end] + link + text[end:]
+        pos = end + len(link)
+    if saved:
+        output_file.write_text(text, encoding='utf-8')
+    return saved
+
+
+def _incomplete_parts(messages, saved_diagrams=0):
+    """List what the export holds only in part, for a warning.
+
+    The extractors leave a bracketed line where the page had something
+    that is not text; this counts those lines, outside code blocks.
+    """
+    text = '\n'.join(m.get('content') or '' for m in messages)
+    text = re.sub(r'^([ >]*)(`{3,})[^\n]*\n.*?^[ >]*\2[ \t]*$', '', text,
+                  flags=re.M | re.S)
+
+    def count(pattern):
+        return len(re.findall(r'^[ >*-]*\[' + pattern, text, flags=re.M))
+
+    lines_only = count(r'Diagram: connecting lines not exported\]')
+    drawings = count(r'Diagram: ') - lines_only - saved_diagrams
+    can_save = any(m.get('diagrams') for m in messages)
+    found = [
+        (drawings, 'drawing(s): only the labels are in the file'
+         + ('. Add --keep-diagrams to save the pictures'
+            if can_save and not saved_diagrams else '')),
+        (lines_only, 'diagram(s) made of page boxes: the text is in the '
+                     'file, the connecting lines are not'),
+        (count(r'(?:Image\b|Attached image\b)'),
+         'image(s): only a description or link is in the file'),
+        (count(r'Attachment\b'),
+         'uploaded file(s): only the name is in the file'),
+        (count(r'Not exported: '),
+         'embedded item(s), such as video or an interactive view'),
+    ]
+    return [f"{n} {what}" for n, what in found if n > 0]
+
+
 def _build_markdown(url, messages, artifacts, assistant_label='Claude'):
     """Build consolidated markdown from extracted data.
 
@@ -2036,6 +2190,13 @@ Examples:
     )
 
     parser.add_argument(
+        '--keep-diagrams',
+        action='store_true',
+        help=('Save drawings (ChatGPT) as .svg files next to the '
+              'markdown and link them there')
+    )
+
+    parser.add_argument(
         '--provider',
         choices=list(PROVIDERS.keys()),
         default=None,
@@ -2173,6 +2334,13 @@ Examples:
                     args.output.rename(auto)
                     args.output = auto
 
+            saved_diagrams = 0
+            if args.keep_diagrams:
+                saved_diagrams = _save_diagrams(
+                    result['messages'], args.output)
+                print(f"   Saved {saved_diagrams} drawing(s) as .svg "
+                      "next to the markdown file")
+
             # Save individual artifacts if requested
             if args.keep_artifacts and args.work_dir:
                 args.work_dir.mkdir(exist_ok=True)
@@ -2197,6 +2365,15 @@ Examples:
 
             print(f"\n🎉 Success! "
                   f"{args.output.absolute()}")
+            incomplete = _incomplete_parts(
+                result['messages'], saved_diagrams)
+            if incomplete:
+                print("\n⚠️  Some parts of this chat are not fully "
+                      "in the file:")
+                for item in incomplete:
+                    print(f"   - {item}")
+                print("   To keep a full copy of the page as a backup, "
+                      "re-run with --keep-html")
             print("\n" + "=" * 70)
             print("📋 To continue this conversation:")
             print("   1. Open a new Claude Desktop chat")

@@ -30,6 +30,8 @@ Your 200k token conversation becomes ~50k tokens (75% reduction) while preservin
 
 ## What's new in v1.9
 
+**v1.10.0: the tool tells you what it could not fully export.** After a ChatGPT or Gemini run it lists drawings, images, uploaded files and embedded items that are only partly in the file. For ChatGPT drawings, add `--keep-diagrams` to save the original pictures as `.svg` files next to the markdown, linked where they appear. They stay pictures: the tool does not convert them to Mermaid, because it would have to guess which boxes are connected.
+
 **v1.9.3: ChatGPT works again after OpenAI's share-page redesign.** v1.9.2 stopped with "No messages found" on ChatGPT links because the page markup changed. v1.9.3 reads the new page and keeps more of it: headings, bold, lists, tables, checklists and code blocks come out as markdown, citations carry their real links plus a numbered Sources list under each answer, and diagrams keep their text labels. The "If you want, I can" suggestions ChatGPT adds for whoever opens the link are left out, because they are not part of the chat.
 
 **v1.9.2: Gemini works again after Google's share-page redesign.** Google rebuilt the Gemini share page in December 2026, so v1.9.1 found no messages and still reported success with an empty file. v1.9.2 reads the new page, including code blocks with their language, tables, formulas (as LaTeX), generated images and the names of uploaded files. For any provider, a run that finds no messages now stops with an error, shows what the page says (for example "This shared link isn't available") and writes no file.
@@ -84,7 +86,7 @@ claude-chat-extractor --version
 Prints the installed version and description, for example:
 
 ```text
-claude-chat-extractor 1.9.3
+claude-chat-extractor 1.10.0
 Extract and consolidate shared Claude, Gemini, ChatGPT, and Google AI Mode conversations
 ```
 
@@ -313,6 +315,7 @@ optional:
                            (only created when needed)
   --keep-artifacts         Save individual artifact files to work dir
   --keep-html              Save intermediate HTML to work dir
+  --keep-diagrams          Save ChatGPT drawings as .svg next to the markdown
   --provider {claude,gemini,chatgpt,aimode}
                            AI provider (auto-detected from URL hostname)
   --slug TEXT              Override the title portion of the auto-generated

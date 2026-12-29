@@ -90,6 +90,7 @@ src/claude_chat_extractor/
 - Auto-detects provider from URL hostname when `--provider` is omitted (falls back to `claude` if no prefix matches)
 - URL validation uses the selected provider's `url_prefix` — warns but does not block
 - Orchestrates: fetch → consolidate (for markdown) or fetch → move PDF
+- After a markdown run, `_incomplete_parts()` warns about content that is only partly exported. Extractors signal it with a bracketed line in the message text (`[Diagram: ...]`, `[Image: ...]`, `[Attachment: ...]`, `[Not exported: ...]`), so a new kind needs a marker plus a line in that function. `--keep-diagrams` writes the SVG source in `message['diagrams']` next to the output file (ChatGPT only) (v1.10.0)
 - Markdown runs with 0 messages exit 1, print the page's own text, and write no output file (v1.9.2)
 
 **`consolidate_markdown(work_dir, output_file, keep_artifacts)`** ([extractor.py:178-287](src/claude_chat_extractor/extractor.py#L178-L287))
