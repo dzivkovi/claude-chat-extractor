@@ -30,6 +30,8 @@ Your 200k token conversation becomes ~50k tokens (75% reduction) while preservin
 
 ## What's new in v1.9
 
+**v1.9.3: ChatGPT works again after OpenAI's share-page redesign.** v1.9.2 stopped with "No messages found" on ChatGPT links because the page markup changed. v1.9.3 reads the new page and keeps more of it: headings, bold, lists, tables, checklists and code blocks come out as markdown, citations carry their real links plus a numbered Sources list under each answer, and diagrams keep their text labels. The "If you want, I can" suggestions ChatGPT adds for whoever opens the link are left out, because they are not part of the chat.
+
 **v1.9.2: Gemini works again after Google's share-page redesign.** Google rebuilt the Gemini share page in December 2026, so v1.9.1 found no messages and still reported success with an empty file. v1.9.2 reads the new page, including code blocks with their language, tables, formulas (as LaTeX), generated images and the names of uploaded files. For any provider, a run that finds no messages now stops with an error, shows what the page says (for example "This shared link isn't available") and writes no file.
 
 **v1.9.1: safer link handling.** Cited page titles are escaped so they cannot inject HTML, link targets cannot break markdown, a Google "unusual traffic" or consent page is never saved as a source, and link lookups are time-bounded so a dead network cannot stall a run. Exports from a healthy run are unchanged.
@@ -82,7 +84,7 @@ claude-chat-extractor --version
 Prints the installed version and description, for example:
 
 ```text
-claude-chat-extractor 1.9.2
+claude-chat-extractor 1.9.3
 Extract and consolidate shared Claude, Gemini, ChatGPT, and Google AI Mode conversations
 ```
 

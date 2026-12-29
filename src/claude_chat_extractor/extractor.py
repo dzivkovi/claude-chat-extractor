@@ -36,7 +36,7 @@ try:
     __version__ = _pkg_meta["Version"]
     __description__ = _pkg_meta["Summary"]
 except (ImportError, PackageNotFoundError):
-    __version__ = "1.9.2"
+    __version__ = "1.9.3"
     __description__ = (
         "Extract and consolidate shared Claude, Gemini, ChatGPT, "
         "and Google AI Mode conversations"
@@ -779,42 +779,324 @@ def _extract_messages_gemini(page):
 def _extract_messages_chatgpt(page):
     """Extract conversation messages from a ChatGPT share page.
 
-    ChatGPT marks every message with a stable [data-message-author-role]
-    attribute whose value is 'user' or 'assistant'. There is one quirk
-    that is the whole reason this extractor exists: assistant messages
-    have innerText='' (the streaming markdown renderer puts content in
-    a tree where the rendered-text algorithm sees nothing) but
-    textContent is correct. So we read innerText first, fall back to
-    textContent. Verified live on a 17-message conversation: 5 user +
-    12 assistant, 62 KB of content end-to-end.
+    Since Dec 2026 the page is an <ol data-conversation-transcript> with
+    one <li data-message-role="user|assistant"> per message. Answers come
+    in two forms that share the same serializer:
+      - plain HTML (p, strong, h2, ul, table, pre);
+      - "DIL" components: the same tags plus data-d-component wrappers
+        (card, row, badge, checkbox, svg diagram), where bold is only a
+        CSS class, so it is read from the computed font weight.
+    Class names are build artifacts and are never used.
 
-    A single user prompt often yields multiple consecutive
-    'assistant' messages (preamble paragraph(s) + main answer + final
-    summary), corresponding to ChatGPT's "Thought for Ns ›" UI element
-    that bundles them. We keep them as separate messages so the
-    consolidated markdown preserves the actual exchange structure.
+    The page also embeds the conversation as JSON
+    (script#octane-conversation-transcript). It is used only for what the
+    visible page leaves out: citation chips have no link, and their URLs
+    are in the JSON in the same order. The JSON's own fallbackMarkdown is
+    not used as the text, because it loses links inside tables,
+    checklists and diagrams.
+
+    Before that, every message carried [data-message-author-role]; that
+    layout is still read when the new list is absent. There, assistant
+    innerText can be '' while textContent is correct, hence the fallback.
     """
-    return page.evaluate("""
+    return page.evaluate(r"""
         () => {
-            const messages = [];
-            const elements = document.querySelectorAll('[data-message-author-role]');
-
-            elements.forEach((el, i) => {
-                const role = el.getAttribute('data-message-author-role');
-                if (role !== 'user' && role !== 'assistant') return;
-
-                let text = (el.innerText || '').trim();
-                if (!text) text = (el.textContent || '').trim();
-
-                if (text.length < 10) return;
-
-                messages.push({
-                    index: i,
-                    role: role,
-                    content: text
+            const items = document.querySelectorAll(
+                'ol[data-conversation-transcript] > li[data-message-role]');
+            if (!items.length) {
+                const messages = [];
+                document.querySelectorAll('[data-message-author-role]').forEach((el, i) => {
+                    const role = el.getAttribute('data-message-author-role');
+                    if (role !== 'user' && role !== 'assistant') return;
+                    let text = (el.innerText || '').trim();
+                    if (!text) text = (el.textContent || '').trim();
+                    if (text.length < 10) return;
+                    messages.push({index: i, role: role, content: text});
                 });
-            });
+                return messages;
+            }
 
+            const rows = {};
+            try {
+                const data = JSON.parse(document.getElementById(
+                    'octane-conversation-transcript').textContent);
+                for (const row of data.rows || []) rows[row.key] = row;
+            } catch (e) { /* links and attachment names are lost, text is not */ }
+
+            // http(s) only, no characters that can end a markdown link, and
+            // without the tracking tag ChatGPT adds to every link.
+            const safeUrl = (raw) => {
+                let u;
+                try { u = new URL(raw); } catch (e) { return ''; }
+                if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+                return u.href
+                    .replace(/([?&])utm_source=chatgpt\.com(&|(?=#)|$)/,
+                        (m, pre, post) => post === '&' ? pre : '')
+                    .replace(/[()\[\]<>"'\\`\s]/g,
+                        c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+            };
+            const label = (s) => (s || '').replace(/\s+/g, ' ').trim()
+                .replace(/\[/g, '(').replace(/\]/g, ')')
+                .replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/`/g, "'");
+
+            // One entry per citation chip, in page order:
+            // [{label, title, url}, ...]
+            const citationsOf = (source) => {
+                if (!source) return [];
+                const norm = (list) => (list || []).map(x => ({
+                    label: x.source_label || x.attribution || x.title || '',
+                    title: x.title || x.source_label || x.attribution || '',
+                    url: safeUrl(x.url),
+                })).filter(x => x.url);
+                const results = (((source.dil || {}).appData || {}).opGenui || {})
+                    .componentResults;
+                if (results) {
+                    const constants = source.dil.constants || {};
+                    return Object.keys(constants)
+                        .sort((a, b) => a - b)
+                        .map(k => results[constants[k]])
+                        .filter(r => r && r.componentName === 'Cite')
+                        .map(r => norm((r.state || {}).items));
+                }
+                return (source.references || [])
+                    .filter(r => r.type === 'grouped_webpages' && !r.isHidden)
+                    .map(r => {
+                        const out = [];
+                        for (const it of (r.data || {}).items || []) {
+                            out.push(...norm([it]), ...norm(it.supporting_websites));
+                        }
+                        return out;
+                    });
+            };
+
+            const CHIP = '[aria-label="Sources"][role="group"], '
+                + '[role="button"][data-d-component="popover-trigger"]';
+
+            const serializer = (cites, used, codes) => {
+                let chip = 0;
+                const kids = (node) => [...node.childNodes].map(serialize).join('');
+                const block = (t) => t.trim() ? '\n' + t.trim() + '\n' : '';
+                const wrap = (t, mark) => {
+                    const m = t.match(/^(\s*)([\s\S]*?)(\s*)$/);
+                    return m[2] ? m[1] + mark + m[2] + mark + m[3] : t;
+                };
+
+                const citation = (node) => {
+                    const spans = [...node.querySelectorAll('span')]
+                        .filter(s => !s.children.length && s.textContent.trim());
+                    const name = spans.length ? spans[0].textContent.trim()
+                        : node.textContent.trim();
+                    const group = cites[chip++] || [];
+                    // A chip whose name does not match keeps its name but
+                    // gets no link: a missing link beats a wrong one.
+                    const first = group.find(x => x.label === name || x.title === name);
+                    if (!first) return name ? ' (' + label(name) + ')' : '';
+                    group.forEach(x => {
+                        if (!used.some(y => y.url === x.url)) used.push(x);
+                    });
+                    const more = group.length > 1 ? ' +' + (group.length - 1) : '';
+                    return ' [' + label(name) + '](' + first.url + ')' + more;
+                };
+
+                // Diagrams are images whose data: URI holds the SVG source.
+                const diagram = (img) => {
+                    const src = img.getAttribute('src') || '';
+                    const comma = src.indexOf(',');
+                    if (!src.startsWith('data:image/svg+xml') || comma < 0) return '';
+                    let xml = src.slice(comma + 1);
+                    try {
+                        xml = src.slice(0, comma).includes('base64')
+                            ? atob(xml) : decodeURIComponent(xml);
+                    } catch (e) { return ''; }
+                    const texts = [...new DOMParser().parseFromString(xml, 'text/html')
+                        .querySelectorAll('text')]
+                        .map(t => t.textContent.replace(/\s+/g, ' ').trim())
+                        .filter(Boolean);
+                    return texts.length ? '\n[Diagram: ' + texts.join(' | ') + ']\n' : '';
+                };
+
+                const table = (tbl) => {
+                    const lines = [...tbl.querySelectorAll('tr')].map(tr =>
+                        '| ' + [...tr.querySelectorAll('th,td')].map(c =>
+                            kids(c).trim().replace(/\|/g, '\\|').replace(/\s+/g, ' ')
+                        ).join(' | ') + ' |');
+                    if (!lines.length) return '';
+                    const cols = tbl.querySelector('tr').querySelectorAll('th,td').length;
+                    lines.splice(1, 0, '| ' + Array(cols).fill('---').join(' | ') + ' |');
+                    return '\n' + lines.join('\n') + '\n';
+                };
+
+                function serialize(node) {
+                    if (node.nodeType === 3) return node.textContent.replace(/\s+/g, ' ');
+                    if (node.nodeType !== 1) return '';
+                    const tag = node.tagName.toLowerCase();
+                    const comp = node.getAttribute('data-d-component');
+
+                    if (node.matches(CHIP)) return citation(node);
+                    if (node.matches('.katex, .katex-display')) {
+                        const tex = node.querySelector('annotation[encoding="application/x-tex"]');
+                        if (tex) {
+                            const t = tex.textContent.trim();
+                            return node.matches('.katex-display')
+                                ? '\n$$\n' + t + '\n$$\n' : '$' + t + '$';
+                        }
+                    }
+                    if (['button', 'svg', 'style', 'script', 'template'].includes(tag)
+                        || node.hidden
+                        || node.getAttribute('aria-hidden') === 'true'
+                        || node.getAttribute('role') === 'status'
+                        || node.matches('[data-assistant-reasoning-summary], '
+                            + '[data-conversation-part="header"], '
+                            + '[data-conversation-part="controls"], '
+                            + '[data-message-content-controls]')) return '';
+                    // Code and table frames repeat the language and hold copy
+                    // buttons; only the <pre> or <table> inside is content.
+                    if (node.querySelector(':scope > [data-message-content-controls]')) {
+                        const inner = node.querySelectorAll('pre, table');
+                        if (inner.length === 1) return serialize(inner[0]);
+                    }
+
+                    if (tag === 'br') return '\n';
+                    if (tag === 'hr') return '\n---\n';
+                    if (tag === 'table') return table(node);
+                    if (comp === 'svg') return diagram(node);
+                    if (comp === 'image' || tag === 'img') {
+                        const img = tag === 'img' ? node : node.querySelector('img');
+                        const alt = img ? label(img.getAttribute('alt')) : '';
+                        return alt ? '\n[Image: ' + alt + ']\n' : '';
+                    }
+                    if (tag === 'pre') {
+                        const code = node.querySelector('code') || node;
+                        const lang = (code.getAttribute('data-code-language') || '').toLowerCase();
+                        const text = node.textContent.replace(/\n+$/, '');
+                        const longest = Math.max(2, ...(text.match(/`{3,}/g) || []).map(x => x.length));
+                        const fence = '`'.repeat(longest + 1);
+                        // Kept aside so whitespace cleanup never edits code.
+                        codes.push(fence + (/^[a-z0-9_+#.-]{1,20}$/.test(lang) ? lang : '')
+                            + '\n' + text + '\n' + fence);
+                        return '\n\u0000' + (codes.length - 1) + '\u0000\n';
+                    }
+                    if (tag === 'code') {
+                        const t = node.textContent.trim();
+                        return t ? '`' + t + '`' : '';
+                    }
+                    if (/^h[1-6]$/.test(tag)) {
+                        const t = kids(node).trim();
+                        return t ? '\n' + '#'.repeat(+tag[1]) + ' ' + t + '\n' : '';
+                    }
+                    if (tag === 'blockquote') {
+                        const t = kids(node).replace(/\n{3,}/g, '\n\n').trim();
+                        return '\n' + t.split('\n').map(l => ('> ' + l).trim()).join('\n') + '\n';
+                    }
+                    if (tag === 'ul' || tag === 'ol') {
+                        const first = tag === 'ol' ? node.start : 0;
+                        const lines = [...node.children]
+                            .filter(c => c.tagName === 'LI')
+                            .map(li => kids(li).trim())
+                            .filter(Boolean)
+                            .map((t, i) => {
+                                const marker = tag === 'ol' ? `${first + i}. ` : '- ';
+                                const pad = ' '.repeat(marker.length);
+                                return marker + t
+                                    .replace(/\n{2,}(?=\s*(?:-|\d+\.) )/g, '\n')
+                                    .split('\n')
+                                    .map((l, j) => j && l ? pad + l : l).join('\n');
+                            });
+                        return lines.length ? '\n' + lines.join('\n') + '\n' : '';
+                    }
+                    if (tag === 'input') {
+                        return node.type === 'checkbox'
+                            ? '\n- [' + (node.checked ? 'x' : ' ') + '] ' : '';
+                    }
+                    if (tag === 'label') return kids(node).trim() + '\n';
+                    if (tag === 'a') {
+                        const t = kids(node).trim();
+                        const url = safeUrl(node.getAttribute('href') || '');
+                        return t ? (url ? '[' + t + '](' + url + ')' : t) : '';
+                    }
+                    if (tag === 'b' || tag === 'strong') return wrap(kids(node), '**');
+                    if (tag === 'i' || tag === 'em') return wrap(kids(node), '*');
+                    if (tag === 'span' && node.hasAttribute('data-d-inline')) {
+                        const own = getComputedStyle(node);
+                        const up = getComputedStyle(node.parentElement);
+                        let t = kids(node);
+                        if (own.fontStyle === 'italic' && up.fontStyle !== 'italic') t = wrap(t, '*');
+                        // Bold is 600 in text and 500 in table cells, over 400.
+                        if (+own.fontWeight >= 500 && +own.fontWeight > +up.fontWeight) {
+                            t = wrap(t, '**');
+                        }
+                        return t;
+                    }
+                    if (comp === 'row' && node.children.length > 1
+                        && [...node.children].every(
+                            c => c.getAttribute('data-d-component') === 'badge')) {
+                        return block([...node.children].map(c => kids(c).trim()).join(' | '));
+                    }
+                    if (tag === 'p') {
+                        return '\n' + kids(node).trim().replace(/ {2,}/g, ' ') + '\n';
+                    }
+                    if (tag === 'div' || tag === 'section'
+                        || comp === 'caption') return '\n' + kids(node).trim() + '\n';
+                    return kids(node);
+                }
+                return serialize;
+            };
+
+            const attachmentLines = (frame) =>
+                [...(frame.attachments || []), ...(frame.fileAttachments || [])].map(a => {
+                    const name = label(a.name || a.fileName || a.filename || a.title || a.alt);
+                    return name ? '[Attachment: ' + name + ']' : '[Attachment]';
+                });
+
+            const messages = [];
+            items.forEach((li, i) => {
+                const role = li.getAttribute('data-message-role');
+                if (role !== 'user' && role !== 'assistant') return;
+                const row = rows[li.id] || {};
+                let text;
+                if (role === 'user') {
+                    const el = li.querySelector('[data-user-message-copy]')
+                        || li.querySelector('[data-user-message-bubble]');
+                    text = [
+                        el ? (el.innerText || el.textContent || '').trim() : '',
+                        attachmentLines(row.frame || {}).join('\n'),
+                    ].filter(Boolean).join('\n\n');
+                } else {
+                    const used = [], codes = [];
+                    const root = li.querySelector('[data-assistant-markdown]') || li;
+                    text = serializer(citationsOf(row.source), used, codes)(root)
+                        .replace(/[ \t]+\n/g, '\n')
+                        .replace(/\n{3,}/g, '\n\n')
+                        .replace(/^(- \[[ x]\] .*)\n+(?=- \[[ x]\] )/gm, '$1\n')
+                        .trim();
+                    // Suggestions ChatGPT adds for whoever opens the link
+                    // ("If you want, I can: ...") are not part of the chat.
+                    const extras = ((row.source || {}).references || [])
+                        .map(r => r.data || {})
+                        .filter(d => (d.source || '').startsWith('receiver_followups'));
+                    const lead = extras.map(d => (d.receiver_followup_section_prefix || '')
+                        .replace(/^[\s-]+|[\s-]+$/g, '')).find(Boolean);
+                    const at = lead ? text.lastIndexOf('\n' + lead) : -1;
+                    if (at >= 0) {
+                        let rest = text.slice(at + 1 + lead.length);
+                        extras.forEach(d => { rest = rest.replace(d.alt || '', ''); });
+                        if (!rest.replace(/[\s-]/g, '')) {
+                            text = text.slice(0, at).replace(/\n+---\s*$/, '').trim();
+                        }
+                    }
+                    // Put code back, padded like the line it sits on.
+                    text = text.replace(/^(.*)\u0000(\d+)\u0000/gm, (m, pre, n) =>
+                        codes[+n].split('\n').map((l, j) =>
+                            (j ? pre.replace(/[^>\s]/g, ' ') : pre) + l).join('\n'));
+                    if (used.length) {
+                        text += '\n\n**Sources:**\n\n' + used.map((s, n) =>
+                            `${n + 1}. [${label(s.title)}](${s.url})`
+                            + (s.label && s.label !== s.title ? ' - ' + label(s.label) : '')
+                        ).join('\n');
+                    }
+                }
+                if (text) messages.push({index: i, role: role, content: text});
+            });
             return messages;
         }
     """)
@@ -852,6 +1134,8 @@ def _extract_artifacts(page):
                     const m = (block.className || '').toString()
                         .match(/language-([A-Za-z0-9_+#.-]{1,20})/);
                     if (m) language = validLang(m[1]);
+                    // ChatGPT since Dec 2026.
+                    if (!language) language = validLang(block.dataset.codeLanguage);
                     if (!language && block.closest('[data-testid="code-block"]')) {
                         const region = block.closest('[role="region"]');
                         const label = region ? region.getAttribute('aria-label') : '';
@@ -1643,9 +1927,9 @@ def fetch_chat(url, format_type='markdown', work_dir=None,
         # available", so a dead link is not mistaken for a layout change.
         page_text = ''
         if not messages:
-            page_text = ' '.join(
-                page.evaluate("document.body.innerText || ''").split()
-            )[:200]
+            page_text = ' '.join(page.evaluate(
+                "document.title + ' - ' + (document.body.innerText || '')"
+            ).split())[:200]
 
         context.close()
 
